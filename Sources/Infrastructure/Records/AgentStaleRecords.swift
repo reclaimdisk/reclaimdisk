@@ -9,17 +9,19 @@ import SharedKernel
 /// was inside this selection, so a hard link that is still in use keeps its bytes.
 struct LiveStaleBuildRecords: StaleBuildRecords {
     func stale(in target: CanonicalPath, untouchedForSeconds: Int64, now: Instant) -> StaleReading {
+        let wall = SystemWallClock().now()
         let limit = Self.cutoff(now: now, untouchedForSeconds: untouchedForSeconds)
+        let writtenSince = Self.cutoff(now: wall, untouchedForSeconds: untouchedForSeconds)
         var inodes: [Inode: CountedInode] = [:]
         var entries = 0
-        switch Self.objectFiles(in: target, olderThan: limit) {
+        switch Self.objectFiles(in: target, olderThan: limit, writtenSince: writtenSince, wall: wall) {
         case .missing: break
         case .unreadable(let reason): return .unreadable(reason)
         case .found(let files):
             entries += files.count
             for file in files { Self.record(file, into: &inodes) }
         }
-        switch Self.incrementalFolders(in: target, olderThan: limit) {
+        switch Self.incrementalFolders(in: target, olderThan: limit, writtenSince: writtenSince, wall: wall) {
         case .missing: break
         case .unreadable(let reason): return .unreadable(reason)
         case .found(let folders, let files):
@@ -71,7 +73,9 @@ struct LiveStaleBuildRecords: StaleBuildRecords {
         }
     }
 
-    private static func objectFiles(in target: CanonicalPath, olderThan limit: Instant) -> FoundFiles {
+    private static func objectFiles(
+        in target: CanonicalPath, olderThan limit: Instant, writtenSince: Instant, wall: Instant
+    ) -> FoundFiles {
         guard let deps = target.appending("debug")?.appending("deps") else { return .missing }
         switch presence(deps.raw) {
         case .missing: return .missing
@@ -88,14 +92,16 @@ struct LiveStaleBuildRecords: StaleBuildRecords {
             case .skip: continue
             case .unreadable(let reason): return .unreadable(reason)
             case .file(let info, let modified):
-                guard modified <= limit else { continue }
+                guard Self.isUntouched(modified, before: limit, writtenSince: writtenSince, wall: wall) else { continue }
                 files.append(info)
             }
         }
         return .found(files)
     }
 
-    private static func incrementalFolders(in target: CanonicalPath, olderThan limit: Instant) -> FoundFolders {
+    private static func incrementalFolders(
+        in target: CanonicalPath, olderThan limit: Instant, writtenSince: Instant, wall: Instant
+    ) -> FoundFolders {
         guard let incremental = target.appending("debug")?.appending("incremental") else { return .missing }
         switch presence(incremental.raw) {
         case .missing: return .missing
@@ -118,7 +124,7 @@ struct LiveStaleBuildRecords: StaleBuildRecords {
                 switch newest(in: child, includingItself: true) {
                 case .unreadable(let reason): return .unreadable(reason)
                 case .time(let modified):
-                    guard modified <= limit else { continue }
+                    guard Self.isUntouched(modified, before: limit, writtenSince: writtenSince, wall: wall) else { continue }
                     folders += 1
                     switch regularFiles(under: child) {
                     case .unreadable(let reason): return .unreadable(reason)
@@ -221,6 +227,18 @@ struct LiveStaleBuildRecords: StaleBuildRecords {
             ))
         }
         return .files(found)
+    }
+
+    /// Untouched means at least `untouchedForSeconds` before `now`, and not written inside that same window of the
+    /// machine clock. The second part keeps a file that was just written when the caller's instant sits ahead of the
+    /// clock that stamped it. When `now` is that clock, the two windows are the same.
+    private static func isUntouched(_ modified: Instant, before limit: Instant, writtenSince: Instant, wall: Instant) -> Bool {
+        guard modified <= limit else { return false }
+        let skew = Instant(seconds: 5, nanoseconds: 0)
+        let latest = wall.nanosecondsSince1970.addingReportingOverflow(skew.nanosecondsSince1970)
+        let ceiling = Instant(nanosecondsSince1970: latest.overflow ? .max : latest.partialValue)
+        if modified > writtenSince && modified <= ceiling { return false }
+        return true
     }
 
     private static func cutoff(now: Instant, untouchedForSeconds: Int64) -> Instant {
